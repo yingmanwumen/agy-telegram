@@ -89,6 +89,10 @@ class IdleMaintenanceManager:
 
     def start(self) -> None:
         """Start the background idle maintenance loop."""
+        compact_idle = int(getattr(self.config, "auto_compact_idle_seconds", 0) or 0)
+        curate_idle = int(getattr(self.config, "auto_skill_curate_idle_seconds", 0) or 0)
+        if compact_idle <= 0 and curate_idle <= 0:
+            return
         if self._task is not None and not self._task.done():
             return
         self._running = True

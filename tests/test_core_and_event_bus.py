@@ -77,6 +77,7 @@ def _make_bot(tmp_path: Path, sync_mode: str = "summary") -> AgyTelegramBot:
     cfg = Config(
         bot_token="123456789:ABCdefGHIjklMNOpqrsTUVwxyz",
         allowed_chat_ids={100},
+        agy_bin_path=str(tmp_path / "missing-agy"),
         agy_working_dir=str(tmp_path),
         stream_throttle_seconds=0.01,
         sessions_file=str(tmp_path / "sessions.json"),
@@ -194,6 +195,7 @@ async def test_core_web_turn_triggers_deferred_restart_flag(tmp_path: Path, monk
     cfg = Config(
         bot_token="123456789:ABCdefGHIjklMNOpqrsTUVwxyz",
         allowed_chat_ids={100},
+        agy_bin_path=str(tmp_path / "missing-agy"),
         agy_working_dir=str(tmp_path),
         sessions_file=str(tmp_path / "sessions.json"),
         pairing_file=str(tmp_path / "pairing.json"),
@@ -232,6 +234,7 @@ async def test_core_get_live_turn_tracks_in_flight_tools_and_clears(tmp_path: Pa
     cfg = Config(
         bot_token="123456789:ABCdefGHIjklMNOpqrsTUVwxyz",
         allowed_chat_ids={100},
+        agy_bin_path=str(tmp_path / "missing-agy"),
         agy_working_dir=str(tmp_path),
         sessions_file=str(tmp_path / "sessions.json"),
         pairing_file=str(tmp_path / "pairing.json"),

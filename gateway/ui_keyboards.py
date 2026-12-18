@@ -331,6 +331,7 @@ async def fetch_agy_models(
         logger.warning("agy binary not found at %s, using fallback models.", fallback_target)
         return DEFAULT_STATIC_MODELS
 
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
             resolved_bin,
@@ -348,6 +349,12 @@ async def fetch_agy_models(
             return parsed
     except Exception as e:
         logger.warning("Failed to fetch models from agy CLI: %s", e)
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
 
     return _CACHED_MODELS or DEFAULT_STATIC_MODELS
 

@@ -14,8 +14,10 @@ def mock_bot(tmp_path):
     cfg = Config(
         bot_token="123456789:ABCdefGHIjklMNOpqrsTUVwxyz",
         allowed_chat_ids={100, 200},
+        agy_bin_path=str(tmp_path / "missing-agy"),
         agy_working_dir=str(tmp_path),
         stream_throttle_seconds=0.01,
+        control_plane_db=str(tmp_path / "control_plane.db"),
         sessions_file=str(tmp_path / "bot_sessions.json"),
         pairing_file=str(tmp_path / "bot_pairing.json"),
         traces_file=str(tmp_path / "traces.jsonl"),
@@ -2001,10 +2003,18 @@ async def test_bot_polling_backoff_on_409_conflict(mock_bot, monkeypatch):
     async def mock_sleep(delay):
         sleep_delays.append(delay)
 
+    mock_bot.config.scheduler_enabled = False
+    mock_bot.config.bus_enabled = False
+    mock_bot.config.auto_compact_idle_seconds = 0
+    mock_bot.config.auto_skill_curate_idle_seconds = 0
+    mock_bot.core.start_quota_monitor = lambda: None
     mock_bot.client.get_updates = mock_get_updates
     monkeypatch.setattr(asyncio, "sleep", mock_sleep)
 
-    await mock_bot.start()
+    try:
+        await mock_bot.start()
+    finally:
+        await mock_bot.stop()
     assert len(attempts) == 2
     assert all(flag is True for _, flag in attempts)
     assert sleep_delays == [5]
