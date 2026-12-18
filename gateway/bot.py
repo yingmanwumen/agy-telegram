@@ -185,6 +185,7 @@ class AgyTelegramBot:
             session_manager=self.session_manager,
             state_file=self._runtime_dir / "maintenance_state.json",
         )
+        self._synced_memory_fp: Dict[str, str] = {}
         self.event_bus.add_listener(self._on_core_event)
         self.bus_server = BusServer(
             socket_path=bus_sock_cfg,
@@ -1807,15 +1808,23 @@ class AgyTelegramBot:
         effective_dir = session.active_path() or self.config.agy_working_dir or None
         effective_system_prompt = self.config.system_prompt or ""
         mem_block = ""
+        conv_id = session.conversation_id
+        mem_sync_key = f"{chat_id}:{active_proj}:{conv_id or 'new'}"
+        mem_fp = ""
         if getattr(self.config, "memory_enabled", True):
+            mem_fp = self.control_plane.get_memory_fingerprint(chat_id, active_proj)
             mem_block = self.control_plane.format_memories_for_prompt(chat_id, active_proj)
             parts = [p for p in (effective_system_prompt.strip(), MEMORY_PROTOCOL_INSTRUCTION, mem_block) if p]
             effective_system_prompt = "\n\n".join(parts)
 
         if effective_system_prompt and effective_system_prompt.strip():
+            # Only inject mem_block on follow-up turns if memories changed (or first turn after restart)
+            needs_mem_sync = bool(mem_block) and (self._synced_memory_fp.get(mem_sync_key) != mem_fp)
             followup_prompt = (
-                f"{COMPACT_TURN_REMINDER}\n\n{mem_block}" if mem_block else COMPACT_TURN_REMINDER
+                f"{COMPACT_TURN_REMINDER}\n\n{mem_block}" if needs_mem_sync else COMPACT_TURN_REMINDER
             )
+            if mem_fp:
+                self._synced_memory_fp[mem_sync_key] = mem_fp
         else:
             followup_prompt = None
 
@@ -1845,7 +1854,6 @@ class AgyTelegramBot:
         last_edit_time = time.time()
         last_edited_content = ""
         final_event: Optional[AgyEvent] = None
-        conv_id = session.conversation_id
         total_tokens = 0
         thinking_tokens = 0
         total_duration = 0.0

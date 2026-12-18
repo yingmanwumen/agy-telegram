@@ -1098,6 +1098,29 @@ class ControlPlaneDB:
             lines.append(f"- #{r['id']} ({scope_tag}) {r['content']}")
         return "\n".join(lines)
 
+    def get_memory_fingerprint(self, chat_id: int, project: str = "") -> str:
+        """Return a lightweight fingerprint of current memories for change detection."""
+        with self._connect() as conn:
+            if project:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id, COALESCE(MAX(updated_at), 0) AS max_ts
+                    FROM memories
+                    WHERE chat_id = ? AND (project = '' OR project = ?)
+                    """,
+                    (int(chat_id), project.strip()),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt, COALESCE(MAX(id), 0) AS max_id, COALESCE(MAX(updated_at), 0) AS max_ts
+                    FROM memories
+                    WHERE chat_id = ?
+                    """,
+                    (int(chat_id),),
+                ).fetchone()
+        return f"{row['cnt']}:{row['max_id']}:{row['max_ts']}"
+
 
 def install_project_bus_rule(
     project_name: str,
