@@ -96,17 +96,20 @@ COMPACT_TURN_REMINDER = (
     '[AGY_PROTOCOL_REMINDER: Match ONLY the user\'s latest prompt language (English/Chinese). '
     'For long or HTML reports, write a standalone .html file to disk and pass ONLY its file path inside [AGY_FILE] (never dump large raw HTML inline). '
     'Use [AGY_FILE], [AGY_ACTIONS], and [AGY_IPC to="<proj>"] blocks when needed. '
-    'If you learn a durable user preference or key project decision, emit [AGY_MEMORY scope="global|project"]<fact>[END_AGY_MEMORY]. '
+    'Memory: to add emit [AGY_MEMORY scope="global|project"]<fact>[END_AGY_MEMORY]; '
+    'to overwrite an existing memory #id emit [AGY_MEMORY scope="global|project" replace="<id>"]<new fact>[END_AGY_MEMORY]; '
+    'to delete obsolete memories emit [AGY_FORGET]<id1,id2>[END_AGY_FORGET]. '
     'Always conclude with [AGY_VOICE lang="en|zh"]...[END_AGY_VOICE] in natural spoken prose without paths, code syntax, or markdown.]'
 )
 
 MEMORY_PROTOCOL_INSTRUCTION = (
     "[GATEWAY_MEMORY_PROTOCOL]\n"
     "When you learn a durable user preference, personal context, environment convention, or key project decision "
-    "that should be remembered across future /new conversations, emit a concise block:\n"
-    '[AGY_MEMORY scope="global"]<one-line durable fact>[END_AGY_MEMORY]\n'
-    'or scope="project" for project-specific conventions/decisions. Most routine turns need NO memory block; '
-    "never write transient chatter or file-edit changelogs."
+    "that should be remembered across future /new conversations, emit:\n"
+    '- New memory: [AGY_MEMORY scope="global|project"]<one-line durable fact>[END_AGY_MEMORY]\n'
+    '- Overwrite/correct existing memory #id: [AGY_MEMORY scope="global|project" replace="<id>"]<updated fact>[END_AGY_MEMORY]\n'
+    '- Forget/delete obsolete memories: [AGY_FORGET]<id1,id2>[END_AGY_FORGET]\n'
+    "Most routine turns need NO memory block; never write transient chatter or file-edit changelogs."
 )
 
 

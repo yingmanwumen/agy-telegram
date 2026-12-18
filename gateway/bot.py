@@ -87,6 +87,7 @@ from gateway.message_formatter import (
     escape_html,
     extract_agy_action_blocks,
     extract_agy_file_blocks,
+    extract_agy_forget_blocks,
     extract_agy_memory_blocks,
     extract_agy_voice_block,
     format_final_result,
@@ -2093,11 +2094,13 @@ class AgyTelegramBot:
                     ev_usage = {"total_tokens": total_tokens, "thinking_tokens": thinking_tokens}
                 self.quota_fallback.record_api_usage(run_model or "", ev_usage)
 
-            # 1. First extract [AGY_VOICE] and [AGY_MEMORY] blocks so they NEVER leak into visible text
+            # 1. First extract [AGY_VOICE], [AGY_MEMORY], and [AGY_FORGET] blocks so they NEVER leak into visible text
             final_raw = accumulated_text or (getattr(final_event, "response", "") or getattr(final_event, "content", "") or "" if final_event else "")
             final_raw, voice_block = extract_agy_voice_block(final_raw)
             final_raw, extracted_memories = extract_agy_memory_blocks(final_raw)
+            final_raw, extracted_forgets = extract_agy_forget_blocks(final_raw)
             self._persist_extracted_memories(chat_id, active_proj, extracted_memories)
+            self._apply_extracted_forgets(chat_id, extracted_forgets)
 
             # 2. Check for [AGY_FILE] protocol blocks in final output
             clean_text, agy_files = extract_agy_file_blocks(final_raw)
@@ -2148,7 +2151,9 @@ class AgyTelegramBot:
                         if voice_block_followup:
                             voice_block = voice_block_followup
                         clean_text, follow_memories = extract_agy_memory_blocks(clean_text)
+                        clean_text, follow_forgets = extract_agy_forget_blocks(clean_text)
                         self._persist_extracted_memories(chat_id, active_proj, follow_memories)
+                        self._apply_extracted_forgets(chat_id, follow_forgets)
                         clean_text, follow_files = extract_agy_file_blocks(clean_text)
                         if follow_files:
                             agy_files.extend(follow_files)
@@ -2745,9 +2750,9 @@ class AgyTelegramBot:
         self,
         chat_id: int,
         active_proj: str,
-        items: List[Dict[str, str]],
+        items: List[Dict[str, Any]],
     ) -> None:
-        """Persist [AGY_MEMORY] items extracted from agent output into SQLite."""
+        """Persist or overwrite [AGY_MEMORY] items extracted from agent output into SQLite."""
         if not items or not getattr(self.config, "memory_enabled", True):
             return
         for item in items:
@@ -2756,10 +2761,31 @@ class AgyTelegramBot:
                 continue
             scope = (item.get("scope") or "global").strip().lower()
             proj = active_proj if scope == "project" else ""
+            replace_id = item.get("replace_id")
             try:
+                if replace_id is not None:
+                    updated = self.control_plane.update_memory(
+                        chat_id=chat_id,
+                        memory_id=int(replace_id),
+                        content=content,
+                        project=proj,
+                        source="auto",
+                    )
+                    if updated is not None:
+                        continue
                 self.control_plane.add_memory(chat_id=chat_id, content=content, project=proj, source="auto")
             except Exception as e:
                 logger.warning("Failed to persist extracted memory: %s", e)
+
+    def _apply_extracted_forgets(self, chat_id: int, forget_ids: List[int]) -> None:
+        """Delete memories requested via [AGY_FORGET] blocks."""
+        if not forget_ids or not getattr(self.config, "memory_enabled", True):
+            return
+        for mid in forget_ids:
+            try:
+                self.control_plane.delete_memory(chat_id=chat_id, memory_id=int(mid))
+            except Exception as e:
+                logger.warning("Failed to delete extracted memory #%s: %s", mid, e)
 
     async def _handle_cmd_remember(self, chat_id: int, arg: str, message_id: int) -> None:
         """Save a durable memory entry (`/remember [project:] <fact>`)."""

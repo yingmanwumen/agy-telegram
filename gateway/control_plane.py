@@ -1032,6 +1032,35 @@ class ControlPlaneDB:
                 ).fetchall()
             return [dict(r) for r in rows]
 
+    def update_memory(
+        self,
+        chat_id: int,
+        memory_id: int,
+        content: str,
+        project: Optional[str] = None,
+        source: str = "auto",
+    ) -> Optional[Dict[str, Any]]:
+        """Overwrite an existing memory entry owned by chat_id."""
+        clean = (content or "").strip()
+        if not clean:
+            return None
+        now = time.time()
+        with self._connect() as conn:
+            if project is not None:
+                cur = conn.execute(
+                    "UPDATE memories SET content = ?, project = ?, source = ?, updated_at = ? WHERE id = ? AND chat_id = ?",
+                    (clean, project.strip(), source, now, int(memory_id), int(chat_id)),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE memories SET content = ?, source = ?, updated_at = ? WHERE id = ? AND chat_id = ?",
+                    (clean, source, now, int(memory_id), int(chat_id)),
+                )
+            if cur.rowcount <= 0:
+                return None
+            row = conn.execute("SELECT * FROM memories WHERE id = ?", (int(memory_id),)).fetchone()
+            return dict(row) if row is not None else None
+
     def delete_memory(self, chat_id: int, memory_id: int) -> bool:
         """Delete a single memory entry owned by chat_id."""
         with self._connect() as conn:
@@ -1063,10 +1092,10 @@ class ControlPlaneDB:
         rows = self.list_memories(chat_id=chat_id, project=project or None, limit=limit)
         if not rows:
             return ""
-        lines = ["[GATEWAY_LONG_TERM_MEMORY — Remember these facts across sessions:]"]
+        lines = ["[GATEWAY_LONG_TERM_MEMORY — Saved durable memories (cite #id to replace or forget):]"]
         for r in reversed(rows):
             scope_tag = f"project:{r['project']}" if r.get("project") else "global"
-            lines.append(f"- ({scope_tag}) {r['content']}")
+            lines.append(f"- #{r['id']} ({scope_tag}) {r['content']}")
         return "\n".join(lines)
 
 

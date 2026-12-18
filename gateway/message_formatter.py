@@ -1309,31 +1309,63 @@ def extract_agy_voice_block(text: str) -> Tuple[str, Optional[AgyVoiceBlock]]:
 
 
 AGY_MEMORY_PATTERN = re.compile(
-    r"\[AGY_MEMORY(?:\s+scope=[\"']?(global|project)[\"']?)?\][ \t]*\r?\n?(.*?)\r?\n?[ \t]*\[END_AGY_MEMORY\]",
+    r"\[AGY_MEMORY(?P<attrs>[^\]]*)\][ \t]*\r?\n?(?P<body>.*?)\r?\n?[ \t]*\[END_AGY_MEMORY\]",
+    re.DOTALL | re.IGNORECASE,
+)
+
+AGY_FORGET_PATTERN = re.compile(
+    r"\[AGY_FORGET\][ \t]*\r?\n?(.*?)\r?\n?[ \t]*\[END_AGY_FORGET\]",
     re.DOTALL | re.IGNORECASE,
 )
 
 
-def extract_agy_memory_blocks(text: str) -> Tuple[str, List[Dict[str, str]]]:
+def extract_agy_memory_blocks(text: str) -> Tuple[str, List[Dict[str, Any]]]:
     """
-    Extract [AGY_MEMORY scope="global|project"]...[END_AGY_MEMORY] blocks from text.
-    Extracted blocks are removed from visible output and returned as a list of dicts.
+    Extract [AGY_MEMORY scope="global|project" replace="<id>"]...[END_AGY_MEMORY] blocks.
+    Extracted blocks are removed from visible output and returned as dicts.
     """
     if not text or "[AGY_MEMORY" not in text.upper():
         return text, []
 
-    memories: List[Dict[str, str]] = []
+    memories: List[Dict[str, Any]] = []
 
     def repl_memory(m: re.Match) -> str:
-        scope = (m.group(1) or "global").strip().lower()
-        body = (m.group(2) or "").strip()
+        attrs = m.group("attrs") or ""
+        body = (m.group("body") or "").strip()
+        scope_m = re.search(r"scope\s*=\s*[\"']?(global|project)[\"']?", attrs, re.IGNORECASE)
+        rep_m = re.search(r"replace\s*=\s*[\"']?#?(\d+)[\"']?", attrs, re.IGNORECASE)
+        scope = (scope_m.group(1) if scope_m else "global").strip().lower()
+        replace_id = int(rep_m.group(1)) if rep_m else None
         if body:
-            memories.append({"scope": scope, "content": body})
+            memories.append({"scope": scope, "replace_id": replace_id, "content": body})
         return ""
 
     cleaned = AGY_MEMORY_PATTERN.sub(repl_memory, text)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     return cleaned, memories
+
+
+def extract_agy_forget_blocks(text: str) -> Tuple[str, List[int]]:
+    """
+    Extract [AGY_FORGET]1, 2[END_AGY_FORGET] blocks from text.
+    Returns (cleaned_text, list_of_memory_ids).
+    """
+    if not text or "[AGY_FORGET" not in text.upper():
+        return text, []
+
+    forget_ids: List[int] = []
+
+    def repl_forget(m: re.Match) -> str:
+        body = (m.group(1) or "").strip()
+        for num_str in re.findall(r"\d+", body):
+            mid = int(num_str)
+            if mid not in forget_ids:
+                forget_ids.append(mid)
+        return ""
+
+    cleaned = AGY_FORGET_PATTERN.sub(repl_forget, text)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, forget_ids
 
 
 def distill_spoken_summary(

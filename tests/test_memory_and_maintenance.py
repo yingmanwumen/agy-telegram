@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 from gateway.control_plane import ControlPlaneDB
 from gateway.idle_maintenance import IdleMaintenanceManager
-from gateway.message_formatter import extract_agy_memory_blocks
+from gateway.message_formatter import extract_agy_forget_blocks, extract_agy_memory_blocks
 
 
 def test_control_plane_memory_crud_and_formatting(tmp_path) -> None:
@@ -19,12 +19,15 @@ def test_control_plane_memory_crud_and_formatting(tmp_path) -> None:
     m1_dup = db.add_memory(chat_id=100, content="prefer concise chinese replies", project="", source="auto")
     assert m1_dup["id"] == m1["id"]
 
+    updated = db.update_memory(chat_id=100, memory_id=m1["id"], content="Prefer ultra-concise Chinese replies")
+    assert updated is not None and updated["content"] == "Prefer ultra-concise Chinese replies"
+
     rows = db.list_memories(chat_id=100, project="projA")
     assert len(rows) == 2
 
     prompt_text = db.format_memories_for_prompt(chat_id=100, project="projA")
-    assert "Prefer concise Chinese replies" in prompt_text
-    assert "(project:projA) Use uv for Python venvs" in prompt_text
+    assert f"#{m1['id']} (global) Prefer ultra-concise Chinese replies" in prompt_text
+    assert f"#{m2['id']} (project:projA) Use uv for Python venvs" in prompt_text
 
     assert db.delete_memory(chat_id=100, memory_id=m2["id"]) is True
     assert len(db.list_memories(chat_id=100, project="projA")) == 1
@@ -32,18 +35,21 @@ def test_control_plane_memory_crud_and_formatting(tmp_path) -> None:
     assert db.list_memories(chat_id=100) == []
 
 
-def test_extract_agy_memory_blocks() -> None:
+def test_extract_agy_memory_and_forget_blocks() -> None:
     raw = (
         "好的，已经记下了。\n\n"
         '[AGY_MEMORY scope="global"]User prefers Python 3.11 with uv[END_AGY_MEMORY]\n'
-        '[AGY_MEMORY scope="project"]Run pytest before restarting systemd[END_AGY_MEMORY]'
+        '[AGY_MEMORY scope="project" replace="5"]Run pytest before restarting systemd[END_AGY_MEMORY]\n'
+        "[AGY_FORGET]1, #2[END_AGY_FORGET]"
     )
     cleaned, items = extract_agy_memory_blocks(raw)
+    cleaned, forget_ids = extract_agy_forget_blocks(cleaned)
     assert cleaned == "好的，已经记下了。"
     assert items == [
-        {"scope": "global", "content": "User prefers Python 3.11 with uv"},
-        {"scope": "project", "content": "Run pytest before restarting systemd"},
+        {"scope": "global", "replace_id": None, "content": "User prefers Python 3.11 with uv"},
+        {"scope": "project", "replace_id": 5, "content": "Run pytest before restarting systemd"},
     ]
+    assert forget_ids == [1, 2]
 
 
 def test_idle_maintenance_triggers_curate_and_compact(tmp_path) -> None:
