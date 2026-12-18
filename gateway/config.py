@@ -96,6 +96,7 @@ COMPACT_TURN_REMINDER = (
     '[AGY_PROTOCOL_REMINDER: Match ONLY the user\'s latest prompt language (English/Chinese). '
     'For long or HTML reports, write a standalone .html file to disk and pass ONLY its file path inside [AGY_FILE] (never dump large raw HTML inline). '
     'Use [AGY_FILE], [AGY_ACTIONS], and [AGY_IPC to="<proj>"] blocks when needed. '
+    'If you learn a durable user preference or key project decision, emit [AGY_MEMORY scope="global|project"]<fact>[END_AGY_MEMORY]. '
     'Always conclude with [AGY_VOICE lang="en|zh"]...[END_AGY_VOICE] in natural spoken prose without paths, code syntax, or markdown.]'
 )
 
