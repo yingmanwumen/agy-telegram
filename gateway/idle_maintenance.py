@@ -10,7 +10,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, Optional, Tuple
 
 from gateway.agy_bridge import AgyBridge
 from gateway.message_formatter import extract_agy_forget_blocks, extract_agy_memory_blocks
@@ -56,12 +56,14 @@ class IdleMaintenanceManager:
         control_plane: Any = None,
         state_file: str | Path = "runtime/maintenance_state.json",
         check_interval_seconds: int = 60,
+        release_bridge: Optional[Callable[[int, str, str], Awaitable[bool]]] = None,
     ) -> None:
         self.config = config
         self.session_manager = session_manager
         self.control_plane = control_plane
         self.state_file = Path(state_file)
         self.check_interval_seconds = max(15, int(check_interval_seconds))
+        self.release_bridge = release_bridge
         self._task: Optional[asyncio.Task] = None
         self._running = False
         self._in_flight: set[str] = set()
@@ -120,11 +122,21 @@ class IdleMaintenanceManager:
             except Exception as e:
                 logger.warning("Idle maintenance loop error: %s", e)
 
-    async def compact_conversation(self, conversation_id: str) -> Tuple[bool, str]:
+    async def compact_conversation(
+        self,
+        conversation_id: str,
+        chat_id: Optional[int] = None,
+        project_name: str = "",
+    ) -> Tuple[bool, str]:
         """Run `agy conversations compact -y <conversation_id>` asynchronously."""
         conv_id = (conversation_id or "").strip()
         if not conv_id:
             return False, "No active conversation_id to compact."
+        if self.release_bridge is not None and chat_id is not None:
+            try:
+                await self.release_bridge(chat_id, project_name, conv_id)
+            except Exception as e:
+                logger.warning("Failed to release idle bridge before compact (%s): %s", conv_id, e)
         agy_bin = self.config.get_resolved_agy_bin()
         proc = await asyncio.create_subprocess_exec(
             agy_bin,
@@ -143,8 +155,11 @@ class IdleMaintenanceManager:
             return False, f"Timed out compacting conversation {conv_id}"
         out_text = (stdout or b"").decode("utf-8", errors="replace").strip()
         err_text = (stderr or b"").decode("utf-8", errors="replace").strip()
+        combined = "\n".join(p for p in (out_text, err_text) if p)
         if proc.returncode == 0:
-            return True, out_text or f"Compacted conversation {conv_id}."
+            if "open in another process" in combined.lower():
+                return False, combined
+            return True, combined or f"Compacted conversation {conv_id}."
         return False, err_text or out_text or f"Compact exited with code {proc.returncode}"
 
     async def curate_project_skills(
@@ -339,7 +354,11 @@ class IdleMaintenanceManager:
                 ):
                     self._in_flight.add(f"compact:{state_key}")
                     try:
-                        ok, msg = await self.compact_conversation(conv_id)
+                        ok, msg = await self.compact_conversation(
+                            conv_id,
+                            chat_id=chat_id,
+                            project_name=proj_name,
+                        )
                         if ok:
                             rec["compacted_turns"] = total_turns
                             self._save_state()

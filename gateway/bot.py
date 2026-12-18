@@ -185,6 +185,7 @@ class AgyTelegramBot:
             session_manager=self.session_manager,
             control_plane=self.control_plane,
             state_file=self._runtime_dir / "maintenance_state.json",
+            release_bridge=self.core.release_idle_bridge,
         )
         self._synced_memory_fp: Dict[str, str] = {}
         self.event_bus.add_listener(self._on_core_event)

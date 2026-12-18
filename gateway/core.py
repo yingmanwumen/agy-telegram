@@ -492,6 +492,38 @@ class GatewayCore:
             bridge.followup_system_prompt = followup_prompt
         return bridge
 
+    async def release_idle_bridge(
+        self,
+        chat_id: int,
+        project: str = "",
+        conversation_id: Optional[str] = None,
+    ) -> bool:
+        """Stop any idle warm AgyBridge holding the target conversation so external CLI ops can run."""
+        clean_proj = (project or "").strip()
+        if self.session_manager.is_busy(chat_id) or (clean_proj and self.is_project_busy(chat_id, clean_proj)):
+            return False
+
+        candidates: List[AgyBridge] = []
+        if clean_proj:
+            b = self._project_bridges.get(self._project_key(chat_id, clean_proj))
+            if b is not None:
+                candidates.append(b)
+        b_active = self.active_bridges.get(chat_id)
+        if b_active is not None and b_active not in candidates:
+            candidates.append(b_active)
+
+        stopped_any = False
+        target_conv = (conversation_id or "").strip()
+        for bridge in candidates:
+            if not bridge.is_running():
+                continue
+            cur_conv = (getattr(bridge, "_current_conv_id", None) or "").strip()
+            if target_conv and cur_conv and cur_conv != target_conv:
+                continue
+            await bridge.stop()
+            stopped_any = True
+        return stopped_any
+
     def write_turn_lock(self) -> None:
         try:
             self._runtime_dir.mkdir(parents=True, exist_ok=True)

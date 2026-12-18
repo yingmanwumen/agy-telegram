@@ -79,7 +79,7 @@ def test_idle_maintenance_triggers_curate_and_compact(tmp_path) -> None:
         calls.append(("curate", project_name, working_dir, conversation_id))
         return True, "ok"
 
-    async def fake_compact(conversation_id):
+    async def fake_compact(conversation_id, **_kwargs):
         calls.append(("compact", conversation_id))
         return True, "ok"
 
@@ -135,7 +135,7 @@ def test_memory_budget_notice_and_idle_consolidation(tmp_path) -> None:
         consolidated.append((chat_id, project_name))
         return True, "ok"
 
-    async def fake_compact(_cid):
+    async def fake_compact(_cid, **_kwargs):
         return True, "ok"
 
     mgr.consolidate_memories = fake_consolidate  # type: ignore[method-assign]
@@ -143,3 +143,42 @@ def test_memory_budget_notice_and_idle_consolidation(tmp_path) -> None:
 
     asyncio.run(mgr.run_once(now=now))
     assert consolidated == [(200, "demo")]
+
+
+def test_compact_releases_bridge_and_detects_open_in_another_process(tmp_path, monkeypatch) -> None:
+    released = []
+
+    async def fake_release(chat_id: int, project_name: str, conv_id: str) -> bool:
+        released.append((chat_id, project_name, conv_id))
+        return True
+
+    class FakeProc:
+        def __init__(self, out: bytes, rc: int = 0) -> None:
+            self._out = out
+            self.returncode = rc
+
+        async def communicate(self):
+            return self._out, b""
+
+    outputs = [
+        b"No conversations to compact.\nSkipping 1 conversation(s) open in another process.\n",
+        b"Compacted conversation conv-999.\n",
+    ]
+
+    async def fake_exec(*_args, **_kwargs):
+        return FakeProc(outputs.pop(0), rc=0)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    cfg = SimpleNamespace(get_resolved_agy_bin=lambda: "agy")
+    sm = SimpleNamespace(_sessions={}, is_busy=lambda _cid: False)
+    mgr = IdleMaintenanceManager(cfg, sm, state_file=tmp_path / "maint3.json", release_bridge=fake_release)
+
+    ok1, msg1 = asyncio.run(mgr.compact_conversation("conv-999", chat_id=100, project_name="demo"))
+    assert ok1 is False
+    assert "open in another process" in msg1
+    assert released == [(100, "demo", "conv-999")]
+
+    ok2, msg2 = asyncio.run(mgr.compact_conversation("conv-999", chat_id=100, project_name="demo"))
+    assert ok2 is True
+    assert "Compacted conversation conv-999." in msg2
