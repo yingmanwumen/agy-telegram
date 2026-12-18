@@ -183,6 +183,7 @@ class AgyTelegramBot:
         self.idle_maintenance = IdleMaintenanceManager(
             config=config,
             session_manager=self.session_manager,
+            control_plane=self.control_plane,
             state_file=self._runtime_dir / "maintenance_state.json",
         )
         self._synced_memory_fp: Dict[str, str] = {}
@@ -1813,7 +1814,12 @@ class AgyTelegramBot:
         mem_fp = ""
         if getattr(self.config, "memory_enabled", True):
             mem_fp = self.control_plane.get_memory_fingerprint(chat_id, active_proj)
-            mem_block = self.control_plane.format_memories_for_prompt(chat_id, active_proj)
+            mem_block = self.control_plane.format_memories_for_prompt(
+                chat_id,
+                active_proj,
+                limit=int(getattr(self.config, "memory_max_entries", 25) or 25),
+                max_chars=int(getattr(self.config, "memory_max_chars", 4000) or 4000),
+            )
             parts = [p for p in (effective_system_prompt.strip(), MEMORY_PROTOCOL_INSTRUCTION, mem_block) if p]
             effective_system_prompt = "\n\n".join(parts)
 

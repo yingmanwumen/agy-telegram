@@ -96,3 +96,50 @@ def test_idle_maintenance_triggers_curate_and_compact(tmp_path) -> None:
     calls.clear()
     asyncio.run(mgr.run_once(now=now + 60))
     assert calls == []
+
+
+def test_memory_budget_notice_and_idle_consolidation(tmp_path) -> None:
+    db = ControlPlaneDB(tmp_path / "cp.db")
+    for i in range(4):
+        db.add_memory(chat_id=200, content=f"Fact {i}: " + ("x" * 30), project="demo")
+    # 4 entries against limit=5 (80%) should trigger MEMORY_BUDGET_NOTICE
+    block = db.format_memories_for_prompt(chat_id=200, project="demo", limit=5, max_chars=2000)
+    assert "[MEMORY_BUDGET_NOTICE:" in block
+
+    now = time.time()
+    session = SimpleNamespace(
+        last_active_at=now - 2000,
+        projects={
+            "demo": {
+                "path": str(tmp_path),
+                "conversation_id": "conv-200",
+                "last_active_at": now - 2000,
+                "stats": {"total_turns": 1},
+            }
+        },
+    )
+    sm = SimpleNamespace(_sessions={200: session}, is_busy=lambda _cid: False)
+    cfg = SimpleNamespace(
+        memory_enabled=True,
+        memory_max_entries=5,
+        memory_max_chars=2000,
+        auto_compact_idle_seconds=1800,
+        auto_skill_curate_idle_seconds=1800,
+        auto_skill_curate_min_turns=3,
+        agy_working_dir=str(tmp_path),
+    )
+    mgr = IdleMaintenanceManager(cfg, sm, control_plane=db, state_file=tmp_path / "maint2.json")
+    consolidated = []
+
+    async def fake_consolidate(chat_id, project_name, working_dir):
+        consolidated.append((chat_id, project_name))
+        return True, "ok"
+
+    async def fake_compact(_cid):
+        return True, "ok"
+
+    mgr.consolidate_memories = fake_consolidate  # type: ignore[method-assign]
+    mgr.compact_conversation = fake_compact  # type: ignore[method-assign]
+
+    asyncio.run(mgr.run_once(now=now))
+    assert consolidated == [(200, "demo")]

@@ -178,6 +178,8 @@ class Config:
     gemini_fallback_model: str = "gemini-4-hydrogen-medium"
     gemini_fallback_file: str = "runtime/gemini_fallback.json"
     memory_enabled: bool = True
+    memory_max_entries: int = 25
+    memory_max_chars: int = 4000
     auto_compact_idle_seconds: int = 1800
     auto_skill_curate_idle_seconds: int = 1800
     auto_skill_curate_min_turns: int = 3
@@ -407,6 +409,8 @@ class Config:
             gemini_fallback_model=gemini_fallback_model,
             gemini_fallback_file=gemini_fallback_file,
             memory_enabled=os.getenv("MEMORY_ENABLED", "true").strip().lower() in ("true", "1", "yes"),
+            memory_max_entries=max(5, int(os.getenv("MEMORY_MAX_ENTRIES", "25") or "25")),
+            memory_max_chars=max(500, int(os.getenv("MEMORY_MAX_CHARS", "4000") or "4000")),
             auto_compact_idle_seconds=max(0, int(os.getenv("AUTO_COMPACT_IDLE_SECONDS", "1800") or "1800")),
             auto_skill_curate_idle_seconds=max(0, int(os.getenv("AUTO_SKILL_CURATE_IDLE_SECONDS", "1800") or "1800")),
             auto_skill_curate_min_turns=max(1, int(os.getenv("AUTO_SKILL_CURATE_MIN_TURNS", "3") or "3")),

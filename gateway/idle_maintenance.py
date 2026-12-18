@@ -13,8 +13,24 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from gateway.agy_bridge import AgyBridge
+from gateway.message_formatter import extract_agy_forget_blocks, extract_agy_memory_blocks
 
 logger = logging.getLogger(__name__)
+
+
+MEMORY_CONSOLIDATION_PROMPT_TEMPLATE = """You are performing background long-term memory consolidation for chat_id={chat_id}, project="{project_name}".
+
+Current saved memories (near budget):
+{memories_block}
+
+Instructions:
+- Merge duplicate or overlapping facts into concise, high-density entries using:
+  [AGY_MEMORY scope="global|project" replace="<keep_id>"]<merged durable fact>[END_AGY_MEMORY]
+- Delete superseded or redundant entries using:
+  [AGY_FORGET]<id1,id2>[END_AGY_FORGET]
+- Preserve distinct, important facts verbatim. Do NOT modify any files on disk.
+- If no consolidation is needed, reply `NO_MEMORY_CHANGES`.
+"""
 
 
 SKILL_CURATION_PROMPT_TEMPLATE = """You are performing background project-skill maintenance for project "{project_name}" in "{working_dir}".
@@ -37,11 +53,13 @@ class IdleMaintenanceManager:
         self,
         config: Any,
         session_manager: Any,
+        control_plane: Any = None,
         state_file: str | Path = "runtime/maintenance_state.json",
         check_interval_seconds: int = 60,
     ) -> None:
         self.config = config
         self.session_manager = session_manager
+        self.control_plane = control_plane
         self.state_file = Path(state_file)
         self.check_interval_seconds = max(15, int(check_interval_seconds))
         self._task: Optional[asyncio.Task] = None
@@ -170,6 +188,75 @@ class IdleMaintenanceManager:
         except Exception as e:
             return False, str(e)
 
+    async def consolidate_memories(
+        self,
+        chat_id: int,
+        project_name: str,
+        working_dir: str,
+    ) -> Tuple[bool, str]:
+        """Consolidate near-budget memories via an ephemeral read-only worker."""
+        if self.control_plane is None:
+            return False, "No control_plane configured."
+        max_entries = int(getattr(self.config, "memory_max_entries", 25) or 25)
+        max_chars = int(getattr(self.config, "memory_max_chars", 4000) or 4000)
+        mem_block = self.control_plane.format_memories_for_prompt(
+            chat_id=chat_id,
+            project=project_name,
+            limit=max_entries,
+            max_chars=max_chars,
+        )
+        if not mem_block:
+            return True, "No memories to consolidate."
+
+        wdir = str(Path(working_dir).expanduser()) if working_dir else str(Path.home())
+        bridge = AgyBridge(
+            agy_bin=self.config.get_resolved_agy_bin(),
+            default_working_dir=wdir,
+            timeout_seconds=180,
+        )
+        prompt = MEMORY_CONSOLIDATION_PROMPT_TEMPLATE.format(
+            chat_id=chat_id,
+            project_name=project_name,
+            memories_block=mem_block,
+        )
+        final_text = ""
+        try:
+            async for ev in bridge.run_ephemeral_worker(
+                prompt=prompt,
+                working_dir=wdir,
+                model=getattr(self.config, "default_model", None) or None,
+                effort="low",
+                timeout_seconds=180,
+                permission_preset="plan",
+            ):
+                if ev.type in ("text", "text_delta"):
+                    final_text += (ev.text_delta or getattr(ev, "content", "") or "")
+                elif ev.type in ("result", "done") and ev.response:
+                    final_text = ev.response
+                elif ev.type == "error":
+                    return False, ev.error_message or "Memory consolidation failed."
+        except Exception as e:
+            return False, str(e)
+
+        cleaned, updates = extract_agy_memory_blocks(final_text)
+        _, forget_ids = extract_agy_forget_blocks(cleaned)
+        applied = 0
+        for item in updates:
+            rep_id = item.get("replace_id")
+            content = (item.get("content") or "").strip()
+            if not content:
+                continue
+            proj = project_name if item.get("scope") == "project" else ""
+            if rep_id is not None and self.control_plane.update_memory(chat_id, rep_id, content, project=proj):
+                applied += 1
+            else:
+                self.control_plane.add_memory(chat_id, content, project=proj, source="auto")
+                applied += 1
+        for fid in forget_ids:
+            if self.control_plane.delete_memory(chat_id, fid):
+                applied += 1
+        return True, f"Consolidated memories (changes={applied})."
+
     async def run_once(self, now: Optional[float] = None) -> None:
         """Inspect idle sessions and run due skill curation / compaction."""
         cur_time = now if now is not None else time.time()
@@ -219,6 +306,28 @@ class IdleMaintenanceManager:
                         logger.info("Auto skill curation [%s] ok=%s: %s", state_key, ok, msg[:120])
                     finally:
                         self._in_flight.discard(f"curate:{state_key}")
+
+                # 3. Auto-consolidate memories when near budget
+                if (
+                    self.control_plane is not None
+                    and getattr(self.config, "memory_enabled", True)
+                    and (compact_idle > 0 or curate_idle > 0)
+                    and idle_secs >= max(compact_idle, curate_idle, 60)
+                    and f"mem:{state_key}" not in self._in_flight
+                ):
+                    max_entries = int(getattr(self.config, "memory_max_entries", 25) or 25)
+                    max_chars = int(getattr(self.config, "memory_max_chars", 4000) or 4000)
+                    cnt = self.control_plane.count_memories(chat_id, project=proj_name)
+                    block = self.control_plane.format_memories_for_prompt(
+                        chat_id, project=proj_name, limit=max_entries, max_chars=max_chars
+                    )
+                    if cnt >= int(max_entries * 0.8) or len(block) >= int(max_chars * 0.8):
+                        self._in_flight.add(f"mem:{state_key}")
+                        try:
+                            ok, msg = await self.consolidate_memories(chat_id, proj_name, wdir)
+                            logger.info("Auto memory consolidation [%s] ok=%s: %s", state_key, ok, msg[:120])
+                        finally:
+                            self._in_flight.discard(f"mem:{state_key}")
 
                 # 2. Auto-compact idle conversation
                 if (

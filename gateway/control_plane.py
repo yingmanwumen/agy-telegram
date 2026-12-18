@@ -1087,16 +1087,46 @@ class ControlPlaneDB:
         chat_id: int,
         project: str = "",
         limit: int = 25,
+        max_chars: int = 4000,
     ) -> str:
-        """Format saved global + project memories for injection into a new session."""
+        """Format saved global + project memories within entry/char budget for prompt injection."""
         rows = self.list_memories(chat_id=chat_id, project=project or None, limit=limit)
         if not rows:
             return ""
-        lines = ["[GATEWAY_LONG_TERM_MEMORY — Saved durable memories (cite #id to replace or forget):]"]
+        total_count = self.count_memories(chat_id=chat_id, project=project or None)
+        body_lines: List[str] = []
+        used_chars = 0
         for r in reversed(rows):
             scope_tag = f"project:{r['project']}" if r.get("project") else "global"
-            lines.append(f"- #{r['id']} ({scope_tag}) {r['content']}")
-        return "\n".join(lines)
+            line = f"- #{r['id']} ({scope_tag}) {r['content']}"
+            if body_lines and used_chars + len(line) + 1 > max_chars:
+                break
+            body_lines.append(line)
+            used_chars += len(line) + 1
+
+        near_limit = total_count >= int(limit * 0.8) or used_chars >= int(max_chars * 0.8)
+        header = "[GATEWAY_LONG_TERM_MEMORY — Saved durable memories (cite #id to replace or forget):]"
+        if near_limit:
+            header += (
+                f"\n[MEMORY_BUDGET_NOTICE: {total_count}/{limit} entries, {used_chars}/{max_chars} chars. "
+                'Consolidate duplicates with replace="<id>" or delete stale items with [AGY_FORGET].]'
+            )
+        return "\n".join([header, *body_lines])
+
+    def count_memories(self, chat_id: int, project: Optional[str] = None) -> int:
+        """Count saved memories for chat_id (global + optional project scope)."""
+        with self._connect() as conn:
+            if project:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM memories WHERE chat_id = ? AND (project = '' OR project = ?)",
+                    (int(chat_id), project.strip()),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM memories WHERE chat_id = ?",
+                    (int(chat_id),),
+                ).fetchone()
+        return int(row[0]) if row else 0
 
     def get_memory_fingerprint(self, chat_id: int, project: str = "") -> str:
         """Return a lightweight fingerprint of current memories for change detection."""
