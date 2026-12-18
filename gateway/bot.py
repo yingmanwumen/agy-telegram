@@ -1806,16 +1806,18 @@ class AgyTelegramBot:
         )
         effective_dir = session.active_path() or self.config.agy_working_dir or None
         effective_system_prompt = self.config.system_prompt or ""
+        mem_block = ""
         if getattr(self.config, "memory_enabled", True):
             mem_block = self.control_plane.format_memories_for_prompt(chat_id, active_proj)
             parts = [p for p in (effective_system_prompt.strip(), MEMORY_PROTOCOL_INSTRUCTION, mem_block) if p]
             effective_system_prompt = "\n\n".join(parts)
 
-        followup_prompt = (
-            COMPACT_TURN_REMINDER
-            if (effective_system_prompt and effective_system_prompt.strip())
-            else None
-        )
+        if effective_system_prompt and effective_system_prompt.strip():
+            followup_prompt = (
+                f"{COMPACT_TURN_REMINDER}\n\n{mem_block}" if mem_block else COMPACT_TURN_REMINDER
+            )
+        else:
+            followup_prompt = None
 
         bridge = self.active_bridges.get(chat_id)
         if bridge is None:
