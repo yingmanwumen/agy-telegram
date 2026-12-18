@@ -99,6 +99,15 @@ COMPACT_TURN_REMINDER = (
     'Always conclude with [AGY_VOICE lang="en|zh"]...[END_AGY_VOICE] in natural spoken prose without paths, code syntax, or markdown.]'
 )
 
+MEMORY_PROTOCOL_INSTRUCTION = (
+    "[GATEWAY_MEMORY_PROTOCOL]\n"
+    "When you learn a durable user preference, personal context, environment convention, or key project decision "
+    "that should be remembered across future /new conversations, emit a concise block:\n"
+    '[AGY_MEMORY scope="global"]<one-line durable fact>[END_AGY_MEMORY]\n'
+    'or scope="project" for project-specific conventions/decisions. Most routine turns need NO memory block; '
+    "never write transient chatter or file-edit changelogs."
+)
+
 
 def resolve_default_agy_bin() -> str:
     """Resolve the default agy CLI binary path from local bin or PATH."""
@@ -164,6 +173,10 @@ class Config:
     gemini_fallback_enabled: bool = False
     gemini_fallback_model: str = "gemini-4-hydrogen-medium"
     gemini_fallback_file: str = "runtime/gemini_fallback.json"
+    memory_enabled: bool = True
+    auto_compact_idle_seconds: int = 1800
+    auto_skill_curate_idle_seconds: int = 1800
+    auto_skill_curate_min_turns: int = 3
 
     @classmethod
     def load(cls, env_path: str | Path | None = None) -> Config:
@@ -389,6 +402,10 @@ class Config:
             gemini_fallback_enabled=gemini_fallback_enabled,
             gemini_fallback_model=gemini_fallback_model,
             gemini_fallback_file=gemini_fallback_file,
+            memory_enabled=os.getenv("MEMORY_ENABLED", "true").strip().lower() in ("true", "1", "yes"),
+            auto_compact_idle_seconds=max(0, int(os.getenv("AUTO_COMPACT_IDLE_SECONDS", "1800") or "1800")),
+            auto_skill_curate_idle_seconds=max(0, int(os.getenv("AUTO_SKILL_CURATE_IDLE_SECONDS", "1800") or "1800")),
+            auto_skill_curate_min_turns=max(1, int(os.getenv("AUTO_SKILL_CURATE_MIN_TURNS", "3") or "3")),
         )
 
     def is_token_valid(self) -> bool:

@@ -1308,6 +1308,34 @@ def extract_agy_voice_block(text: str) -> Tuple[str, Optional[AgyVoiceBlock]]:
     return cleaned, voice_block
 
 
+AGY_MEMORY_PATTERN = re.compile(
+    r"\[AGY_MEMORY(?:\s+scope=[\"']?(global|project)[\"']?)?\][ \t]*\r?\n?(.*?)\r?\n?[ \t]*\[END_AGY_MEMORY\]",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def extract_agy_memory_blocks(text: str) -> Tuple[str, List[Dict[str, str]]]:
+    """
+    Extract [AGY_MEMORY scope="global|project"]...[END_AGY_MEMORY] blocks from text.
+    Extracted blocks are removed from visible output and returned as a list of dicts.
+    """
+    if not text or "[AGY_MEMORY" not in text.upper():
+        return text, []
+
+    memories: List[Dict[str, str]] = []
+
+    def repl_memory(m: re.Match) -> str:
+        scope = (m.group(1) or "global").strip().lower()
+        body = (m.group(2) or "").strip()
+        if body:
+            memories.append({"scope": scope, "content": body})
+        return ""
+
+    cleaned = AGY_MEMORY_PATTERN.sub(repl_memory, text)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, memories
+
+
 def distill_spoken_summary(
     text: str,
     has_exports: bool = False,

@@ -51,7 +51,8 @@ from gateway.commands import (
     handle_cmd_voice as cmd_handle_voice,
     handle_cmd_web as cmd_handle_web,
 )
-from gateway.config import COMPACT_TURN_REMINDER, Config
+from gateway.config import COMPACT_TURN_REMINDER, MEMORY_PROTOCOL_INSTRUCTION, Config
+from gateway.idle_maintenance import IdleMaintenanceManager
 from gateway.control_plane import ControlPlaneDB
 from gateway.core import GatewayCore, html_to_plain
 from gateway.quota_fallback import is_quota_exhausted_error
@@ -86,6 +87,7 @@ from gateway.message_formatter import (
     escape_html,
     extract_agy_action_blocks,
     extract_agy_file_blocks,
+    extract_agy_memory_blocks,
     extract_agy_voice_block,
     format_final_result,
     format_pinned_banner,
@@ -177,6 +179,11 @@ class AgyTelegramBot:
         )
         self.quota_fallback = self.core.quota_fallback
         self.core.set_on_quota_restored(self._on_quota_restored_notify)
+        self.idle_maintenance = IdleMaintenanceManager(
+            config=config,
+            session_manager=self.session_manager,
+            state_file=self._runtime_dir / "maintenance_state.json",
+        )
         self.event_bus.add_listener(self._on_core_event)
         self.bus_server = BusServer(
             socket_path=bus_sock_cfg,
@@ -733,6 +740,7 @@ class AgyTelegramBot:
         if getattr(self.config, "scheduler_enabled", True):
             self.scheduler.start(self._execute_scheduled_task)
         self.core.start_quota_monitor()
+        self.idle_maintenance.start()
 
         self._sync_control_plane_projects()
         if getattr(self.config, "bus_enabled", True):
@@ -791,6 +799,7 @@ class AgyTelegramBot:
     async def stop(self) -> None:
         """Gracefully stop the bot runner and interrupt active agy processes."""
         self.running = False
+        await self.idle_maintenance.stop()
         await self.core.stop_quota_monitor()
         await self.web_ui.stop()
         await self.bus_server.stop()
@@ -1047,6 +1056,16 @@ class AgyTelegramBot:
         elif canonical_cmd == "logs":
             default_view = "traces" if clean_cmd in ("traces", "trace") else "errors"
             await self.handle_cmd_logs(chat_id, arg, default_view=default_view)
+        elif canonical_cmd == "remember":
+            await self._handle_cmd_remember(chat_id, arg, message_id)
+        elif canonical_cmd == "memories":
+            await self._handle_cmd_memories(chat_id, message_id)
+        elif canonical_cmd == "forget":
+            await self._handle_cmd_forget(chat_id, arg, message_id)
+        elif canonical_cmd == "compact":
+            await self._handle_cmd_compact(chat_id, message_id)
+        elif canonical_cmd == "curate":
+            await self._handle_cmd_curate(chat_id, message_id)
         elif canonical_cmd == "stop":
             await self.handle_cmd_stop(chat_id)
         elif canonical_cmd == "restart":
@@ -1785,9 +1804,15 @@ class AgyTelegramBot:
             default=getattr(self.config, "default_permission_preset", "auto"),
         )
         effective_dir = session.active_path() or self.config.agy_working_dir or None
+        effective_system_prompt = self.config.system_prompt or ""
+        if getattr(self.config, "memory_enabled", True):
+            mem_block = self.control_plane.format_memories_for_prompt(chat_id, active_proj)
+            parts = [p for p in (effective_system_prompt.strip(), MEMORY_PROTOCOL_INSTRUCTION, mem_block) if p]
+            effective_system_prompt = "\n\n".join(parts)
+
         followup_prompt = (
             COMPACT_TURN_REMINDER
-            if (self.config.system_prompt and self.config.system_prompt.strip())
+            if (effective_system_prompt and effective_system_prompt.strip())
             else None
         )
 
@@ -1797,11 +1822,12 @@ class AgyTelegramBot:
                 agy_bin=self.config.get_resolved_agy_bin(),
                 default_working_dir=effective_dir,
                 timeout_seconds=self.config.agy_timeout_seconds,
-                system_prompt=self.config.system_prompt,
+                system_prompt=effective_system_prompt,
                 followup_system_prompt=followup_prompt,
             )
             self.active_bridges[chat_id] = bridge
         else:
+            bridge.system_prompt = effective_system_prompt
             bridge.followup_system_prompt = followup_prompt
 
         tool_events: List[str] = []
@@ -2067,9 +2093,11 @@ class AgyTelegramBot:
                     ev_usage = {"total_tokens": total_tokens, "thinking_tokens": thinking_tokens}
                 self.quota_fallback.record_api_usage(run_model or "", ev_usage)
 
-            # 1. First extract [AGY_VOICE] spoken summary from final output so it NEVER leaks into HTML files or visible text
+            # 1. First extract [AGY_VOICE] and [AGY_MEMORY] blocks so they NEVER leak into visible text
             final_raw = accumulated_text or (getattr(final_event, "response", "") or getattr(final_event, "content", "") or "" if final_event else "")
             final_raw, voice_block = extract_agy_voice_block(final_raw)
+            final_raw, extracted_memories = extract_agy_memory_blocks(final_raw)
+            self._persist_extracted_memories(chat_id, active_proj, extracted_memories)
 
             # 2. Check for [AGY_FILE] protocol blocks in final output
             clean_text, agy_files = extract_agy_file_blocks(final_raw)
@@ -2119,6 +2147,8 @@ class AgyTelegramBot:
                         clean_text, voice_block_followup = extract_agy_voice_block(clean_text)
                         if voice_block_followup:
                             voice_block = voice_block_followup
+                        clean_text, follow_memories = extract_agy_memory_blocks(clean_text)
+                        self._persist_extracted_memories(chat_id, active_proj, follow_memories)
                         clean_text, follow_files = extract_agy_file_blocks(clean_text)
                         if follow_files:
                             agy_files.extend(follow_files)
@@ -2710,6 +2740,123 @@ class AgyTelegramBot:
             source="scheduler",
             payload={"level": "error" if is_error else "info", "title": f"{task.kind}: {task.task_id}", "message": run_summary},
         )
+
+    def _persist_extracted_memories(
+        self,
+        chat_id: int,
+        active_proj: str,
+        items: List[Dict[str, str]],
+    ) -> None:
+        """Persist [AGY_MEMORY] items extracted from agent output into SQLite."""
+        if not items or not getattr(self.config, "memory_enabled", True):
+            return
+        for item in items:
+            content = (item.get("content") or "").strip()
+            if not content:
+                continue
+            scope = (item.get("scope") or "global").strip().lower()
+            proj = active_proj if scope == "project" else ""
+            try:
+                self.control_plane.add_memory(chat_id=chat_id, content=content, project=proj, source="auto")
+            except Exception as e:
+                logger.warning("Failed to persist extracted memory: %s", e)
+
+    async def _handle_cmd_remember(self, chat_id: int, arg: str, message_id: int) -> None:
+        """Save a durable memory entry (`/remember [project:] <fact>`)."""
+        raw = (arg or "").strip()
+        if not raw:
+            await self._safe_send_message(
+                chat_id=chat_id,
+                text="Usage: <code>/remember &lt;fact&gt;</code> or <code>/remember project: &lt;fact&gt;</code>",
+                reply_to_message_id=message_id,
+            )
+            return
+        session = self.session_manager.get_session(chat_id)
+        proj = ""
+        if raw.lower().startswith("project:"):
+            proj = session.active_project or "default"
+            raw = raw[len("project:"):].strip()
+        if not raw:
+            await self._safe_send_message(chat_id=chat_id, text="⚠️ Memory text cannot be empty.", reply_to_message_id=message_id)
+            return
+        rec = self.control_plane.add_memory(chat_id=chat_id, content=raw, project=proj, source="manual")
+        scope_label = f"project:{proj}" if proj else "global"
+        await self._safe_send_message(
+            chat_id=chat_id,
+            text=f"🧠 Saved memory <code>#{rec['id']}</code> (<i>{escape_html(scope_label)}</i>):\n{escape_html(rec['content'])}",
+            reply_to_message_id=message_id,
+        )
+
+    async def _handle_cmd_memories(self, chat_id: int, message_id: int) -> None:
+        """List saved long-term memories (`/memories`)."""
+        session = self.session_manager.get_session(chat_id)
+        rows = self.control_plane.list_memories(chat_id=chat_id, project=session.active_project or None, limit=30)
+        if not rows:
+            await self._safe_send_message(
+                chat_id=chat_id,
+                text="🧠 No long-term memories saved yet. Use <code>/remember &lt;fact&gt;</code> to add one.",
+                reply_to_message_id=message_id,
+            )
+            return
+        lines = ["🧠 <b>Saved Long-Term Memories:</b>"]
+        for r in rows:
+            scope = f"project:{r['project']}" if r.get("project") else "global"
+            lines.append(f"• <code>#{r['id']}</code> [<i>{escape_html(scope)}</i>] {escape_html(r['content'])}")
+        lines.append("\nDelete with <code>/forget &lt;id&gt;</code> or <code>/forget all</code>.")
+        await self._safe_send_message(chat_id=chat_id, text="\n".join(lines), reply_to_message_id=message_id)
+
+    async def _handle_cmd_forget(self, chat_id: int, arg: str, message_id: int) -> None:
+        """Delete a memory by ID or clear all (`/forget <id|all>`)."""
+        target = (arg or "").strip().lower()
+        if not target:
+            await self._safe_send_message(
+                chat_id=chat_id,
+                text="Usage: <code>/forget &lt;id&gt;</code> or <code>/forget all</code>",
+                reply_to_message_id=message_id,
+            )
+            return
+        if target == "all":
+            count = self.control_plane.clear_memories(chat_id=chat_id)
+            await self._safe_send_message(chat_id=chat_id, text=f"🧹 Cleared {count} memory entries.", reply_to_message_id=message_id)
+            return
+        try:
+            mem_id = int(target.lstrip("#"))
+        except ValueError:
+            await self._safe_send_message(chat_id=chat_id, text="⚠️ Invalid memory ID.", reply_to_message_id=message_id)
+            return
+        ok = self.control_plane.delete_memory(chat_id=chat_id, memory_id=mem_id)
+        msg = f"🗑️ Deleted memory <code>#{mem_id}</code>." if ok else f"⚠️ Memory <code>#{mem_id}</code> not found."
+        await self._safe_send_message(chat_id=chat_id, text=msg, reply_to_message_id=message_id)
+
+    async def _handle_cmd_compact(self, chat_id: int, message_id: int) -> None:
+        """Manually compact the active conversation (`agy conversations compact -y <id>`)."""
+        session = self.session_manager.get_session(chat_id)
+        conv_id = session.conversation_id
+        if not conv_id:
+            await self._safe_send_message(chat_id=chat_id, text="⚠️ No active conversation to compact yet.", reply_to_message_id=message_id)
+            return
+        await self._safe_send_message(chat_id=chat_id, text=f"🗜️ Compacting conversation <code>{escape_html(conv_id)}</code>...", reply_to_message_id=message_id)
+        ok, detail = await self.idle_maintenance.compact_conversation(conv_id)
+        prefix = "✅" if ok else "❌"
+        await self._safe_send_message(chat_id=chat_id, text=f"{prefix} {escape_html(detail)}", reply_to_message_id=message_id)
+
+    async def _handle_cmd_curate(self, chat_id: int, message_id: int) -> None:
+        """Manually curate project-specific `.agents/skills/` for the active project."""
+        session = self.session_manager.get_session(chat_id)
+        proj = session.active_project or "default"
+        wdir = session.active_path() or self.config.agy_working_dir or str(Path.cwd())
+        await self._safe_send_message(
+            chat_id=chat_id,
+            text=f"🛠️ Curating project skills for <b>{escape_html(proj)}</b> in <code>{escape_html(wdir)}</code>...",
+            reply_to_message_id=message_id,
+        )
+        ok, detail = await self.idle_maintenance.curate_project_skills(
+            project_name=proj,
+            working_dir=wdir,
+            conversation_id=session.conversation_id,
+        )
+        prefix = "✅" if ok else "❌"
+        await self._safe_send_message(chat_id=chat_id, text=f"{prefix} {escape_html(detail[:3500])}", reply_to_message_id=message_id)
 
 
 if __name__ == "__main__":

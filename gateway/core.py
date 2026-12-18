@@ -27,6 +27,7 @@ from gateway.lan_media import resolve_gateway_network_info
 from gateway.message_formatter import (
     extract_agy_action_blocks,
     extract_agy_file_blocks,
+    extract_agy_memory_blocks,
     extract_agy_voice_block,
     format_tool_summary,
 )
@@ -64,6 +65,7 @@ def extract_turn_protocols(
 ) -> Dict[str, Any]:
     """Extract [AGY_VOICE], [AGY_ACTIONS], [AGY_FILE], and [AGY_IPC] blocks from raw output."""
     cleaned, voice_block = extract_agy_voice_block(raw_text or "")
+    cleaned, memory_items = extract_agy_memory_blocks(cleaned)
     cleaned, action_items = extract_agy_action_blocks(cleaned)
     cleaned, file_blocks = extract_agy_file_blocks(cleaned)
     cleaned, ipc_calls = extract_ipc_calls(
@@ -75,6 +77,7 @@ def extract_turn_protocols(
     return {
         "clean_text": cleaned.strip(),
         "voice_block": voice_block,
+        "memory_items": memory_items,
         "action_items": action_items,
         "file_blocks": file_blocks,
         "ipc_calls": ipc_calls,

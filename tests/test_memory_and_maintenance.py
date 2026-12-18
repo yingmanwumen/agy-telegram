@@ -1,0 +1,92 @@
+"""Tests for gateway-scoped SQLite long-term memory and idle background maintenance."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from types import SimpleNamespace
+
+from gateway.control_plane import ControlPlaneDB
+from gateway.idle_maintenance import IdleMaintenanceManager
+from gateway.message_formatter import extract_agy_memory_blocks
+
+
+def test_control_plane_memory_crud_and_formatting(tmp_path) -> None:
+    db = ControlPlaneDB(tmp_path / "cp.db")
+    m1 = db.add_memory(chat_id=100, content="Prefer concise Chinese replies", project="", source="manual")
+    m2 = db.add_memory(chat_id=100, content="Use uv for Python venvs", project="projA", source="auto")
+    # Deduplicate case-insensitively on same chat_id + project
+    m1_dup = db.add_memory(chat_id=100, content="prefer concise chinese replies", project="", source="auto")
+    assert m1_dup["id"] == m1["id"]
+
+    rows = db.list_memories(chat_id=100, project="projA")
+    assert len(rows) == 2
+
+    prompt_text = db.format_memories_for_prompt(chat_id=100, project="projA")
+    assert "Prefer concise Chinese replies" in prompt_text
+    assert "(project:projA) Use uv for Python venvs" in prompt_text
+
+    assert db.delete_memory(chat_id=100, memory_id=m2["id"]) is True
+    assert len(db.list_memories(chat_id=100, project="projA")) == 1
+    assert db.clear_memories(chat_id=100) == 1
+    assert db.list_memories(chat_id=100) == []
+
+
+def test_extract_agy_memory_blocks() -> None:
+    raw = (
+        "好的，已经记下了。\n\n"
+        '[AGY_MEMORY scope="global"]User prefers Python 3.11 with uv[END_AGY_MEMORY]\n'
+        '[AGY_MEMORY scope="project"]Run pytest before restarting systemd[END_AGY_MEMORY]'
+    )
+    cleaned, items = extract_agy_memory_blocks(raw)
+    assert cleaned == "好的，已经记下了。"
+    assert items == [
+        {"scope": "global", "content": "User prefers Python 3.11 with uv"},
+        {"scope": "project", "content": "Run pytest before restarting systemd"},
+    ]
+
+
+def test_idle_maintenance_triggers_curate_and_compact(tmp_path) -> None:
+    now = time.time()
+    session = SimpleNamespace(
+        last_active_at=now - 2000,
+        projects={
+            "demo": {
+                "path": str(tmp_path),
+                "conversation_id": "conv-123",
+                "last_active_at": now - 2000,
+                "stats": {"total_turns": 4},
+            }
+        },
+    )
+    sm = SimpleNamespace(_sessions={100: session}, is_busy=lambda _cid: False)
+    cfg = SimpleNamespace(
+        auto_compact_idle_seconds=1800,
+        auto_skill_curate_idle_seconds=1800,
+        auto_skill_curate_min_turns=3,
+        agy_working_dir=str(tmp_path),
+    )
+    mgr = IdleMaintenanceManager(cfg, sm, state_file=tmp_path / "maint.json")
+    calls = []
+
+    async def fake_curate(project_name, working_dir, conversation_id=None):
+        calls.append(("curate", project_name, working_dir, conversation_id))
+        return True, "ok"
+
+    async def fake_compact(conversation_id):
+        calls.append(("compact", conversation_id))
+        return True, "ok"
+
+    mgr.curate_project_skills = fake_curate  # type: ignore[method-assign]
+    mgr.compact_conversation = fake_compact  # type: ignore[method-assign]
+
+    asyncio.run(mgr.run_once(now=now))
+    assert calls == [
+        ("curate", "demo", str(tmp_path), "conv-123"),
+        ("compact", "conv-123"),
+    ]
+
+    # Second run with no new turns should be a no-op
+    calls.clear()
+    asyncio.run(mgr.run_once(now=now + 60))
+    assert calls == []

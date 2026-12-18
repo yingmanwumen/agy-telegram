@@ -139,6 +139,18 @@ class ControlPlaneDB:
                     value TEXT NOT NULL,
                     updated_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS memories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL DEFAULT 0,
+                    project TEXT NOT NULL DEFAULT '',
+                    content TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'auto',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_memories_chat_proj
+                    ON memories(chat_id, project, id DESC);
                 """
             )
             cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
@@ -946,6 +958,116 @@ class ControlPlaneDB:
             "notable_events": notable_events,
             "recent_runs": runs[:15],
         }
+
+    # --- Long-term gateway memory (isolated from global GEMINI.md) ---
+
+    def add_memory(
+        self,
+        chat_id: int,
+        content: str,
+        project: str = "",
+        source: str = "auto",
+    ) -> Dict[str, Any]:
+        """Store or refresh a durable memory entry for this chat/project."""
+        clean = (content or "").strip()
+        if not clean:
+            raise ValueError("Memory content cannot be empty.")
+        proj = (project or "").strip()
+        now = time.time()
+        with self._connect() as conn:
+            existing = conn.execute(
+                """
+                SELECT id, chat_id, project, content, source, created_at, updated_at
+                FROM memories
+                WHERE chat_id = ? AND project = ? AND lower(content) = lower(?)
+                LIMIT 1
+                """,
+                (int(chat_id), proj, clean),
+            ).fetchone()
+            if existing is not None:
+                conn.execute(
+                    "UPDATE memories SET updated_at = ?, source = ? WHERE id = ?",
+                    (now, source, int(existing["id"])),
+                )
+                row = conn.execute("SELECT * FROM memories WHERE id = ?", (int(existing["id"]),)).fetchone()
+                return dict(row)
+            cur = conn.execute(
+                """
+                INSERT INTO memories (chat_id, project, content, source, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (int(chat_id), proj, clean, source, now, now),
+            )
+            row = conn.execute("SELECT * FROM memories WHERE id = ?", (int(cur.lastrowid),)).fetchone()
+            return dict(row)
+
+    def list_memories(
+        self,
+        chat_id: int,
+        project: Optional[str] = None,
+        limit: int = 30,
+    ) -> List[Dict[str, Any]]:
+        """List memories for a chat (global + optional project scope)."""
+        lim = max(1, min(int(limit), 100))
+        with self._connect() as conn:
+            if project:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM memories
+                    WHERE chat_id = ? AND (project = '' OR project = ?)
+                    ORDER BY updated_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (int(chat_id), project.strip(), lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM memories
+                    WHERE chat_id = ?
+                    ORDER BY updated_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (int(chat_id), lim),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_memory(self, chat_id: int, memory_id: int) -> bool:
+        """Delete a single memory entry owned by chat_id."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM memories WHERE id = ? AND chat_id = ?",
+                (int(memory_id), int(chat_id)),
+            )
+            return cur.rowcount > 0
+
+    def clear_memories(self, chat_id: int, project: Optional[str] = None) -> int:
+        """Delete all memories for chat_id (optionally filtered by project)."""
+        with self._connect() as conn:
+            if project is not None:
+                cur = conn.execute(
+                    "DELETE FROM memories WHERE chat_id = ? AND project = ?",
+                    (int(chat_id), project.strip()),
+                )
+            else:
+                cur = conn.execute("DELETE FROM memories WHERE chat_id = ?", (int(chat_id),))
+            return int(cur.rowcount)
+
+    def format_memories_for_prompt(
+        self,
+        chat_id: int,
+        project: str = "",
+        limit: int = 25,
+    ) -> str:
+        """Format saved global + project memories for injection into a new session."""
+        rows = self.list_memories(chat_id=chat_id, project=project or None, limit=limit)
+        if not rows:
+            return ""
+        lines = ["[GATEWAY_LONG_TERM_MEMORY — Remember these facts across sessions:]"]
+        for r in reversed(rows):
+            scope_tag = f"project:{r['project']}" if r.get("project") else "global"
+            lines.append(f"- ({scope_tag}) {r['content']}")
+        return "\n".join(lines)
 
 
 def install_project_bus_rule(
